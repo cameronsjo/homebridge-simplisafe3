@@ -56,7 +56,9 @@ class SS3Camera extends SimpliSafe3Accessory {
             this.log(`Camera '${name}' streaming via legacy FLV`);
         }
 
+        this.delegate = delegate;
         this.controller = delegate.controller;
+        this.motionResetTimer = null;
 
         this.startListening();
     }
@@ -262,14 +264,28 @@ class SS3Camera extends SimpliSafe3Accessory {
         return this._getWebRTCProvider() === 'MIST';
     }
 
+    updateDetails(cameraDetails) {
+        if (!cameraDetails) return;
+        this.cameraDetails = cameraDetails;
+        this.delegate?.updateCameraDetails?.(cameraDetails);
+        if (this.accessory) {
+            this._updateBatteryStatus();
+        }
+    }
+
     startListening() {
         this.simplisafe.on(EVENT_TYPES.CAMERA_MOTION, (data) => {
             if (!this._validateEvent(EVENT_TYPES.CAMERA_MOTION, data)) return;
+            this.delegate?.invalidateSnapshotCache?.();
             this.accessory
                 .getService(this.api.hap.Service.MotionSensor)
                 .updateCharacteristic(this.api.hap.Characteristic.MotionDetected, true);
             this.motionIsTriggered = true;
-            setTimeout(() => {
+            if (this.motionResetTimer) {
+                clearTimeout(this.motionResetTimer);
+            }
+            this.motionResetTimer = setTimeout(() => {
+                this.motionResetTimer = null;
                 this.accessory
                     .getService(this.api.hap.Service.MotionSensor)
                     .updateCharacteristic(this.api.hap.Characteristic.MotionDetected, false);
@@ -278,10 +294,18 @@ class SS3Camera extends SimpliSafe3Accessory {
         });
         this.simplisafe.on(EVENT_TYPES.DOORBELL, (data) => {
             if (!this._validateEvent(EVENT_TYPES.DOORBELL, data)) return;
+            this.delegate?.invalidateSnapshotCache?.();
             this.accessory
                 .getService(this.api.hap.Service.Doorbell)
                 .getCharacteristic(this.api.hap.Characteristic.ProgrammableSwitchEvent)
                 .setValue(0);
+        });
+        this.simplisafe.on(EVENT_TYPES.CAMERAS_UPDATED, (cameras) => {
+            if (!Array.isArray(cameras)) return;
+            const updated = cameras.find((cam) => cam.uuid === this.id);
+            if (updated) {
+                this.updateDetails(updated);
+            }
         });
     }
 
