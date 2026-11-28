@@ -331,7 +331,7 @@ class SimpliSafe3 extends EventEmitter {
             await this.getSubscription();
         }
 
-        if (forceRefresh || !this.lastSensorRequest) {
+        if (forceRefresh || !this.lastSensorRequest || (forceUpdate && !this.lastSensorForceUpdate)) {
             const pending = this.request({
                 method: 'GET',
                 url: `/ss3/subscriptions/${this.subId}/sensors?forceUpdate=${forceUpdate ? 'true' : 'false'}`
@@ -340,6 +340,7 @@ class SimpliSafe3 extends EventEmitter {
                     setTimeout(() => {
                         if (this.lastSensorRequest === pending) {
                             this.lastSensorRequest = null;
+                            this.lastSensorForceUpdate = false;
                         }
                     }, sensorCacheTime);
                     return data;
@@ -347,10 +348,12 @@ class SimpliSafe3 extends EventEmitter {
                 .catch((err) => {
                     if (this.lastSensorRequest === pending) {
                         this.lastSensorRequest = null;
+                        this.lastSensorForceUpdate = false;
                     }
                     throw err;
                 });
             this.lastSensorRequest = pending;
+            this.lastSensorForceUpdate = forceUpdate;
         }
 
         const data = await this.lastSensorRequest;

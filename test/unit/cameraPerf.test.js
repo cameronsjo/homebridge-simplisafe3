@@ -196,13 +196,13 @@ test('LiveKitStreamingDelegate reuses active live stream frame for snapshots wit
 
 test('LiveKitStreamingDelegate._getLiveKitToken uses cached subId and retries once on 401', async () => {
     let refreshed = 0;
-    let fetchCalls = 0;
+    const authHeaders = [];
     const origFetch = global.fetch;
     global.fetch = async (url, opts) => {
-        fetchCalls++;
+        authHeaders.push(opts.headers.Authorization);
         assert.match(url, /\/v2\/cameras\/cam-uuid-1\/sub-42\/live-view$/);
         assert.ok(opts.signal);
-        if (fetchCalls === 1) {
+        if (authHeaders.length === 1) {
             return { ok: false, status: 401 };
         }
         return {
@@ -213,19 +213,19 @@ test('LiveKitStreamingDelegate._getLiveKitToken uses cached subId and retries on
     };
 
     try {
-        const delegate = makeLiveKitDelegate({
-            authManager: {
-                accessToken: 'tok-1',
-                isAuthenticated: () => true,
-                refreshCredentials: async () => {
-                    refreshed++;
-                }
+        const authManager = {
+            accessToken: 'tok-1',
+            isAuthenticated: () => true,
+            refreshCredentials: async () => {
+                refreshed++;
+                authManager.accessToken = 'tok-2';
             }
-        });
+        };
+        const delegate = makeLiveKitDelegate({ authManager });
         const token = await delegate._getLiveKitToken();
         assert.equal(token, 'lk-jwt');
         assert.equal(refreshed, 1);
-        assert.equal(fetchCalls, 2);
+        assert.deepEqual(authHeaders, ['Bearer tok-1', 'Bearer tok-2']);
     } finally {
         global.fetch = origFetch;
     }

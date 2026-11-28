@@ -30,10 +30,10 @@ class StreamingDelegate {
 
         this.pendingSessions = {};
         this.ongoingSessions = {};
-        this.cachedSnapshot = null;
-        this.snapshotCacheTime = 0;
+        this.cachedSnapshots = new Map();
         this.snapshotCacheTTL = SNAPSHOT_CACHE_TTL_MS;
-        this.inFlightSnapshot = null;
+        this.snapshotGeneration = 0;
+        this.inFlightSnapshots = new Map();
         this.serverIpAddress = null;
         this.serverIpCacheTime = 0;
 
@@ -92,7 +92,11 @@ class StreamingDelegate {
     }
 
     invalidateSnapshotCache() {
-        this.snapshotCacheTime = 0;
+        this.snapshotGeneration += 1;
+        this.inFlightSnapshots.clear();
+        for (const entry of this.cachedSnapshots.values()) {
+            entry.time = 0;
+        }
     }
 
     updateCameraDetails(cameraDetails) {
@@ -176,13 +180,17 @@ class StreamingDelegate {
             }
         }
 
-        if (this.cachedSnapshot && Date.now() - this.snapshotCacheTime < this.snapshotCacheTTL) {
-            callback(undefined, this.cachedSnapshot);
+        const cached = this.cachedSnapshots.get(resolution);
+        if (cached && Date.now() - cached.time < this.snapshotCacheTTL) {
+            callback(undefined, cached.img);
             return;
         }
 
-        if (!this.inFlightSnapshot) {
-            this.inFlightSnapshot = (async () => {
+        const gen = this.snapshotGeneration;
+        const inFlightKey = `${gen}:${resolution}`;
+        let pending = this.inFlightSnapshots.get(inFlightKey);
+        if (!pending) {
+            pending = (async () => {
                 try {
                     await this._resolveMediaHost();
                 } catch (_err) {
@@ -198,28 +206,33 @@ class StreamingDelegate {
                 };
 
                 const img = await this._fetchSnapshotWithTimeout(url);
-                this.cachedSnapshot = img;
-                this.snapshotCacheTime = Date.now();
+                if (this.snapshotGeneration === gen) {
+                    this.cachedSnapshots.set(resolution, { img, time: Date.now() });
+                }
                 return img;
             })().finally(() => {
-                this.inFlightSnapshot = null;
+                if (this.inFlightSnapshots.get(inFlightKey) === pending) {
+                    this.inFlightSnapshots.delete(inFlightKey);
+                }
             });
+            this.inFlightSnapshots.set(inFlightKey, pending);
         }
 
         try {
-            const img = await this.inFlightSnapshot;
+            const img = await pending;
             if (this.ss3Camera.debug)
                 this.log(
                     `Closed '${this.cameraDetails.cameraSettings.cameraName}' snapshot request with ${Math.round(img.length / 1000)}kB image`
                 );
             callback(undefined, img);
         } catch (err) {
-            if (this.cachedSnapshot) {
+            const stale = this.cachedSnapshots.get(resolution);
+            if (stale) {
                 this.log.warn(
                     `Snapshot request failed for '${this.cameraDetails.cameraSettings.cameraName}', serving stale snapshot:`,
                     err.message || err
                 );
-                callback(undefined, this.cachedSnapshot);
+                callback(undefined, stale.img);
                 return;
             }
             this.log.error(

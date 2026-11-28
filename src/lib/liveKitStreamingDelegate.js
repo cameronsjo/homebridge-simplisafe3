@@ -37,6 +37,7 @@ const LIVEKIT_URL = 'wss://livestream.services.simplisafe.com:7880';
 const LIVEKIT_TOKEN_TIMEOUT_MS = 10000;
 const LIVEKIT_CONNECT_TIMEOUT_MS = 15000;
 const SNAPSHOT_ENCODE_TIMEOUT_MS = 10000;
+const SNAPSHOT_TOTAL_BUDGET_MS = 24000;
 const ACTIVE_FRAME_MAX_AGE_MS = 5000;
 const FFMPEG_SIGKILL_DELAY_MS = 2000;
 
@@ -62,6 +63,7 @@ class LiveKitStreamingDelegate {
         this.cachedSnapshot = null;
         this.snapshotCacheTime = 0;
         this.snapshotCacheTTL = this._calculateSnapshotCacheTTL();
+        this.snapshotGeneration = 0;
         this.inFlightSnapshot = null;
 
         const fps = this.cameraDetails.cameraSettings?.admin?.fps || 30;
@@ -125,7 +127,9 @@ class LiveKitStreamingDelegate {
     }
 
     invalidateSnapshotCache() {
+        this.snapshotGeneration += 1;
         this.snapshotCacheTime = 0;
+        this.inFlightSnapshot = null;
     }
 
     updateCameraDetails(cameraDetails) {
@@ -169,13 +173,17 @@ class LiveKitStreamingDelegate {
             return;
         }
 
+        const gen = this.snapshotGeneration;
+
         // Reuse the latest frame from an active live stream instead of opening a second room
         const activeFrame = this._getActiveStreamFrame();
         if (activeFrame) {
             try {
                 const snapshot = await this._frameToJpeg(activeFrame, request.width, request.height);
-                this.cachedSnapshot = snapshot;
-                this.snapshotCacheTime = Date.now();
+                if (this.snapshotGeneration === gen) {
+                    this.cachedSnapshot = snapshot;
+                    this.snapshotCacheTime = Date.now();
+                }
                 this.log(
                     `[LiveKitDelegate] Snapshot captured from active stream in ${Date.now() - startTime}ms (size: ${Math.round(snapshot.length / 1024)}KB)`
                 );
@@ -188,17 +196,24 @@ class LiveKitStreamingDelegate {
             }
         }
 
-        // Coalesce concurrent snapshot requests so multiple Home clients share one LiveKit room
-        if (!this.inFlightSnapshot) {
-            this.inFlightSnapshot = this._captureSnapshotWithRetries(request.width, request.height, startTime).finally(
+        // Coalesce concurrent snapshot requests within the same cache generation
+        if (!this.inFlightSnapshot || this.inFlightSnapshot.gen !== gen) {
+            const entry = {
+                gen,
+                promise: null
+            };
+            entry.promise = this._captureSnapshotWithRetries(request.width, request.height, startTime, gen).finally(
                 () => {
-                    this.inFlightSnapshot = null;
+                    if (this.inFlightSnapshot === entry) {
+                        this.inFlightSnapshot = null;
+                    }
                 }
             );
+            this.inFlightSnapshot = entry;
         }
 
         try {
-            const snapshot = await this.inFlightSnapshot;
+            const snapshot = await this.inFlightSnapshot.promise;
             callback(undefined, snapshot);
         } catch (lastErr) {
             // A stale real frame beats the generic placeholder tile
@@ -218,22 +233,29 @@ class LiveKitStreamingDelegate {
         }
     }
 
-    async _captureSnapshotWithRetries(width, height, startTime) {
-        // Attempt 1 gives slow-waking outdoor cameras (e.g. Garage ~16.3s cold wake)
-        // enough time to deliver a frame without being killed mid-wake; attempt 2
-        // recovers from a genuine LiveKit session stall.
-        const attemptTimeouts = [18000, 15000];
+    async _captureSnapshotWithRetries(width, height, startTime, gen) {
+        // Stay within HAP's ~25s snapshot budget across both attempts:
+        // attempt 1 gets up to 15s, attempt 2 uses remaining budget if >= 3s left.
+        const deadline = startTime + SNAPSHOT_TOTAL_BUDGET_MS;
+        const maxPerAttempt = [15000, 9000];
         let lastErr = null;
-        for (let attempt = 0; attempt < attemptTimeouts.length; attempt++) {
+        for (let attempt = 0; attempt < maxPerAttempt.length; attempt++) {
+            const remaining = deadline - Date.now();
+            if (attempt > 0 && remaining < 3000) {
+                break;
+            }
+            const timeoutMs = Math.min(maxPerAttempt[attempt], Math.max(remaining, 1000));
             try {
                 if (this.ss3Camera.debug) {
                     this.log(
                         `[LiveKitDelegate] ${attempt === 0 ? 'Cache miss, starting' : 'Retrying'} LiveKit session for snapshot (attempt ${attempt + 1})`
                     );
                 }
-                const snapshot = await this._captureSnapshotFromLiveKit(width, height, attemptTimeouts[attempt]);
-                this.cachedSnapshot = snapshot;
-                this.snapshotCacheTime = Date.now();
+                const snapshot = await this._captureSnapshotFromLiveKit(width, height, timeoutMs);
+                if (this.snapshotGeneration === gen) {
+                    this.cachedSnapshot = snapshot;
+                    this.snapshotCacheTime = Date.now();
+                }
                 this.log(
                     `[LiveKitDelegate] Snapshot captured in ${Date.now() - startTime}ms (size: ${Math.round(snapshot.length / 1024)}KB)`
                 );
@@ -285,18 +307,20 @@ class LiveKitStreamingDelegate {
                         // Convert frame to JPEG using FFmpeg
                         const jpeg = await this._frameToJpeg(frame, width, height);
 
-                        resolved = true;
-                        clearTimeout(timeout);
-                        await room.disconnect();
-                        resolve(jpeg);
+                        if (!resolved) {
+                            resolved = true;
+                            clearTimeout(timeout);
+                            resolve(jpeg);
+                            room.disconnect().catch(() => {});
+                        }
                         break;
                     }
                 } catch (e) {
                     if (!resolved) {
                         resolved = true;
                         clearTimeout(timeout);
-                        await room.disconnect();
                         reject(e);
+                        room.disconnect().catch(() => {});
                     }
                 }
             });
@@ -495,8 +519,12 @@ class LiveKitStreamingDelegate {
         switch (request.type) {
         case this.api.hap.StreamRequestTypes.START:
             this.log(`[LiveKitDelegate] Starting stream session ${shortId}...`);
-            await this._startLiveKitStream(sessionIdentifier, request);
-            callback();
+            try {
+                await this._startLiveKitStream(sessionIdentifier, request);
+                callback();
+            } catch (err) {
+                callback(err);
+            }
             break;
 
         case this.api.hap.StreamRequestTypes.RECONFIGURE:
@@ -560,11 +588,23 @@ class LiveKitStreamingDelegate {
 
     async _connectRoomWithTimeout(room, token, timeoutMs = LIVEKIT_CONNECT_TIMEOUT_MS) {
         let timer;
+        let timedOut = false;
+        const connectPromise = room.connect(LIVEKIT_URL, token, { autoSubscribe: true }).then(
+            () => {
+                if (timedOut) {
+                    room.disconnect().catch(() => {});
+                }
+            },
+            (err) => {
+                if (!timedOut) throw err;
+            }
+        );
         try {
             await Promise.race([
-                room.connect(LIVEKIT_URL, token, { autoSubscribe: true }),
+                connectPromise,
                 new Promise((_, reject) => {
                     timer = setTimeout(() => {
+                        timedOut = true;
                         reject(new Error(`LiveKit room connect timed out after ${timeoutMs}ms`));
                     }, timeoutMs);
                 })
@@ -593,7 +633,7 @@ class LiveKitStreamingDelegate {
             token = await this._getLiveKitToken();
         } catch (e) {
             this.log.error(`[LiveKitDelegate] Failed to get LiveKit token: ${e.message}`);
-            return;
+            throw e;
         }
 
         // Stream parameters
@@ -650,8 +690,22 @@ class LiveKitStreamingDelegate {
 
             const ffmpeg = spawn(this.ss3Camera.ffmpegPath, ffmpegArgs, { env: process.env });
             session.ffmpeg = ffmpeg;
+            session.ffmpegWidth = srcWidth;
+            session.ffmpegHeight = srcHeight;
 
             ffmpeg.stdin.on('error', () => {}); // Guard against EPIPE on shutdown/crash
+
+            const handleFfmpegExit = (reason) => {
+                if (this.ss3Camera.debug) {
+                    this.log(
+                        `[LiveKitDelegate] FFmpeg stopped (${reason}, frames: ${frameCount}, dropped: ${droppedFrames})`
+                    );
+                }
+                if (!session.stopping && this.ongoingSessions[sessionIdentifier] === session) {
+                    this._stopLiveKitStream(sessionIdentifier).catch(() => {});
+                    this.controller.forceStopStreamingSession?.(sessionIdentifier);
+                }
+            };
 
             ffmpeg.stderr.on('data', (data) => {
                 const msg = data.toString().trim();
@@ -660,17 +714,8 @@ class LiveKitStreamingDelegate {
                 }
             });
 
-            ffmpeg.on('close', (code) => {
-                if (this.ss3Camera.debug) {
-                    this.log(
-                        `[LiveKitDelegate] FFmpeg closed (code: ${code}, frames: ${frameCount}, dropped: ${droppedFrames})`
-                    );
-                }
-                if (!session.stopping && this.ongoingSessions[sessionIdentifier] === session) {
-                    this._stopLiveKitStream(sessionIdentifier).catch(() => {});
-                    this.controller.forceStopStreamingSession?.(sessionIdentifier);
-                }
-            });
+            ffmpeg.on('error', (err) => handleFfmpegExit(`error: ${err.message}`));
+            ffmpeg.on('close', (code) => handleFfmpegExit(`code: ${code}`));
 
             return ffmpeg;
         };
@@ -701,6 +746,12 @@ class LiveKitStreamingDelegate {
                     // Defer FFmpeg spawn until the first real frame tells us true WxH
                     if (!session.ffmpeg) {
                         spawnStreamFfmpeg(frame.width, frame.height);
+                    }
+
+                    // Guard rawvideo pipe alignment if WebRTC adapts resolution mid-stream
+                    if (frame.width !== session.ffmpegWidth || frame.height !== session.ffmpegHeight) {
+                        droppedFrames++;
+                        continue;
                     }
 
                     session.lastFrame = frame;
@@ -758,6 +809,10 @@ class LiveKitStreamingDelegate {
 
             await this._connectRoomWithTimeout(room, token);
 
+            if (session.stopping || this.ongoingSessions[sessionIdentifier] !== session) {
+                return;
+            }
+
             if (this.ss3Camera.debug) {
                 this.log(`[LiveKitDelegate] Connected to room: ${room.name}`);
             }
@@ -789,6 +844,7 @@ class LiveKitStreamingDelegate {
         } catch (e) {
             this.log.error(`[LiveKitDelegate] Failed to start stream: ${e.message}`);
             await this._stopLiveKitStream(sessionIdentifier);
+            throw e;
         }
     }
 
@@ -827,15 +883,20 @@ class LiveKitStreamingDelegate {
         const duration = session.startTime ? Math.round((Date.now() - session.startTime) / 1000) : 0;
         this.log(`[LiveKitDelegate] Stopping session ${shortId} (duration: ${duration}s)`);
 
-        // Refresh snapshot cache from the last live frame so Home tiles stay fresh
+        // Refresh snapshot cache from the last live frame so Home tiles stay fresh,
+        // without overwriting a newer snapshot that landed while encoding.
         if (
             session.lastFrame &&
             (!this.cachedSnapshot || Date.now() - this.snapshotCacheTime > 30000)
         ) {
+            const genAtStop = this.snapshotGeneration;
+            const cacheTimeAtStop = this.snapshotCacheTime;
             this._frameToJpeg(session.lastFrame, session.targetWidth || 1280, session.targetHeight || 720)
                 .then((jpeg) => {
-                    this.cachedSnapshot = jpeg;
-                    this.snapshotCacheTime = Date.now();
+                    if (this.snapshotGeneration === genAtStop && this.snapshotCacheTime === cacheTimeAtStop) {
+                        this.cachedSnapshot = jpeg;
+                        this.snapshotCacheTime = Date.now();
+                    }
                 })
                 .catch(() => {});
         }
