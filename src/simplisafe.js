@@ -44,7 +44,8 @@ export const EVENT_TYPES = {
     DOORLOCK_ERROR: 'DOORLOCK_ERROR',
     POWER_OUTAGE: 'POWER_OUTAGE',
     POWER_RESTORED: 'POWER_RESTORED',
-    USER_INITIATED_TEST: 'USER_INITIATED_TEST'
+    USER_INITIATED_TEST: 'USER_INITIATED_TEST',
+    CAMERAS_UPDATED: 'CAMERAS_UPDATED'
 };
 
 export class RateLimitError extends Error {
@@ -98,6 +99,7 @@ class SimpliSafe3 extends EventEmitter {
     storagePath;
     nSocketConnectFailures = 0;
     socketHeartbeatIntervalID;
+    socketReconnectTimerID;
     socketIsAlive;
     isAwaitingSocketReconnect;
     isBlocked;
@@ -123,6 +125,19 @@ class SimpliSafe3 extends EventEmitter {
     resetRateLimitHandler() {
         this.isBlocked = false;
         this.nextBlockInterval = rateLimitInitialInterval;
+        // If REST just succeeded while the event socket is parked in a long backoff
+        // (e.g. after an ISP outage), wake the socket reconnect immediately instead
+        // of waiting out the exponential timer.
+        if (this.isAwaitingSocketReconnect && this.socketReconnectTimerID) {
+            clearTimeout(this.socketReconnectTimerID);
+            this.socketReconnectTimerID = undefined;
+            this.isAwaitingSocketReconnect = false;
+            this.nSocketConnectFailures = 0;
+            this.startListening().catch((err) => {
+                this.log.error('SimpliSafe real time events reconnect failed:', err?.message ?? err);
+                this.handleSocketConnectionFailure();
+            });
+        }
     }
 
     setRateLimitHandler() {
@@ -247,24 +262,28 @@ class SimpliSafe3 extends EventEmitter {
         }
 
         if (forceRefresh || !this.lastSubscriptionRequests[subscriptionId]) {
-            this.lastSubscriptionRequests[subscriptionId] = await this.request({
+            const pending = this.request({
                 method: 'GET',
                 url: `/subscriptions/${subscriptionId}/`
             })
                 .then((sub) => {
+                    setTimeout(() => {
+                        if (this.lastSubscriptionRequests[subscriptionId] === pending) {
+                            this.lastSubscriptionRequests[subscriptionId] = null;
+                        }
+                    }, subscriptionCacheTime);
                     return sub;
                 })
                 .catch((err) => {
-                    throw err;
-                })
-                .finally(() => {
-                    setTimeout(() => {
+                    if (this.lastSubscriptionRequests[subscriptionId] === pending) {
                         this.lastSubscriptionRequests[subscriptionId] = null;
-                    }, subscriptionCacheTime);
+                    }
+                    throw err;
                 });
+            this.lastSubscriptionRequests[subscriptionId] = pending;
         }
 
-        const data = this.lastSubscriptionRequests[subscriptionId];
+        const data = await this.lastSubscriptionRequests[subscriptionId];
         return data.subscription;
     }
 
@@ -312,25 +331,32 @@ class SimpliSafe3 extends EventEmitter {
             await this.getSubscription();
         }
 
-        if (forceRefresh || !this.lastSensorRequest) {
-            this.lastSensorRequest = await this.request({
+        if (forceRefresh || !this.lastSensorRequest || (forceUpdate && !this.lastSensorForceUpdate)) {
+            const pending = this.request({
                 method: 'GET',
                 url: `/ss3/subscriptions/${this.subId}/sensors?forceUpdate=${forceUpdate ? 'true' : 'false'}`
             })
                 .then((data) => {
+                    setTimeout(() => {
+                        if (this.lastSensorRequest === pending) {
+                            this.lastSensorRequest = null;
+                            this.lastSensorForceUpdate = false;
+                        }
+                    }, sensorCacheTime);
                     return data;
                 })
                 .catch((err) => {
-                    throw err;
-                })
-                .finally(() => {
-                    setTimeout(() => {
+                    if (this.lastSensorRequest === pending) {
                         this.lastSensorRequest = null;
-                    }, sensorCacheTime);
+                        this.lastSensorForceUpdate = false;
+                    }
+                    throw err;
                 });
+            this.lastSensorRequest = pending;
+            this.lastSensorForceUpdate = forceUpdate;
         }
 
-        const data = this.lastSensorRequest;
+        const data = await this.lastSensorRequest;
         return data.sensors;
     }
 
@@ -350,24 +376,28 @@ class SimpliSafe3 extends EventEmitter {
         }
 
         if (forceRefresh || !this.lastLockRequest) {
-            this.lastLockRequest = await this.request({
+            const pending = this.request({
                 method: 'GET',
                 url: `/doorlock/${this.subId}`
             })
                 .then((data) => {
+                    setTimeout(() => {
+                        if (this.lastLockRequest === pending) {
+                            this.lastLockRequest = null;
+                        }
+                    }, sensorCacheTime);
                     return data;
                 })
                 .catch((err) => {
-                    throw err;
-                })
-                .finally(() => {
-                    setTimeout(() => {
+                    if (this.lastLockRequest === pending) {
                         this.lastLockRequest = null;
-                    }, sensorCacheTime);
+                    }
+                    throw err;
                 });
+            this.lastLockRequest = pending;
         }
 
-        const data = this.lastLockRequest;
+        const data = await this.lastLockRequest;
         this.refreshLockoutEnabled = data.length > 0;
         return data;
     }
@@ -639,7 +669,9 @@ class SimpliSafe3 extends EventEmitter {
 
         const retryInterval = Math.min(2 ** this.nSocketConnectFailures * socketRetryInterval, socketMaxRetryInterval);
         if (this.debug) this.log(`SSAPI socket connection lost. Next attempt will be in ${retryInterval / 1000}s.`);
-        setTimeout(() => {
+        clearTimeout(this.socketReconnectTimerID);
+        this.socketReconnectTimerID = setTimeout(() => {
+            this.socketReconnectTimerID = undefined;
             this.isAwaitingSocketReconnect = false;
             // startListening can reject (e.g. getUserId hits a rate limit); a floating
             // rejection here would crash the bridge, so log it and schedule another try
@@ -718,6 +750,9 @@ class SimpliSafe3 extends EventEmitter {
                     this.alarmSubscriptions
                         .filter((sub) => sub.id === system.serial)
                         .map((sub) => sub.callback(system));
+                    if (Array.isArray(system.cameras)) {
+                        this.emit(EVENT_TYPES.CAMERAS_UPDATED, system.cameras);
+                    }
                 } catch (err) {
                     if (!(err instanceof RateLimitError)) {
                         // never log rate limit errors as they are handled elsewhere

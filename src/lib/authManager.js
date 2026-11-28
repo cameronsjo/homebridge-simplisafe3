@@ -61,6 +61,7 @@ class SimpliSafe3AuthenticationManager extends events.EventEmitter {
     codeChallenge;
     expiry;
     refreshInterval;
+    refreshPromise = null;
     chmodWarned = false;
     log;
     debug;
@@ -170,6 +171,17 @@ class SimpliSafe3AuthenticationManager extends events.EventEmitter {
     }
 
     async refreshCredentials() {
+        if (this.refreshPromise) {
+            return this.refreshPromise;
+        }
+
+        this.refreshPromise = this._doRefreshCredentials().finally(() => {
+            this.refreshPromise = null;
+        });
+        return this.refreshPromise;
+    }
+
+    async _doRefreshCredentials() {
         if (!this.accountsFileExists() && this.refreshToken === undefined) {
             throw new Error('No valid authentication credentials detected.');
         }

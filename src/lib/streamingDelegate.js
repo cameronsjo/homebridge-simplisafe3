@@ -10,6 +10,9 @@ import isDocker from 'is-docker';
 import jpegExtract from 'jpeg-extract';
 
 const dnsLookup = promisify(dns.lookup);
+const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
+const SNAPSHOT_CACHE_TTL_MS = 10 * 1000;
+const SNAPSHOT_TIMEOUT_MS = 10 * 1000;
 
 const privacyShutterImage = path.resolve(__dirname, '..', 'images', 'privacyshutter_snapshot.png');
 const privacyShutterImageInBytes = fs.readFileSync(privacyShutterImage);
@@ -27,6 +30,12 @@ class StreamingDelegate {
 
         this.pendingSessions = {};
         this.ongoingSessions = {};
+        this.cachedSnapshots = new Map();
+        this.snapshotCacheTTL = SNAPSHOT_CACHE_TTL_MS;
+        this.snapshotGeneration = 0;
+        this.inFlightSnapshots = new Map();
+        this.serverIpAddress = null;
+        this.serverIpCacheTime = 0;
 
         const fps = this.cameraDetails.cameraSettings.admin.fps;
         const streamingOptions = {
@@ -82,6 +91,53 @@ class StreamingDelegate {
         this.controller = cameraController;
     }
 
+    invalidateSnapshotCache() {
+        this.snapshotGeneration += 1;
+        this.inFlightSnapshots.clear();
+        for (const entry of this.cachedSnapshots.values()) {
+            entry.time = 0;
+        }
+    }
+
+    updateCameraDetails(cameraDetails) {
+        if (cameraDetails) {
+            this.cameraDetails = cameraDetails;
+        }
+    }
+
+    async _resolveMediaHost() {
+        if (this.serverIpAddress && Date.now() - this.serverIpCacheTime < DNS_CACHE_TTL_MS) {
+            return this.serverIpAddress;
+        }
+        try {
+            const newIpAddress = await dnsLookup('media.simplisafe.com');
+            this.serverIpAddress = newIpAddress.address;
+            this.serverIpCacheTime = Date.now();
+            return this.serverIpAddress;
+        } catch (err) {
+            if (this.serverIpAddress) {
+                return this.serverIpAddress;
+            }
+            throw err;
+        }
+    }
+
+    async _fetchSnapshotWithTimeout(url) {
+        let timer;
+        try {
+            return await Promise.race([
+                jpegExtract(url),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => {
+                        reject(new Error(`Snapshot request timed out after ${SNAPSHOT_TIMEOUT_MS}ms`));
+                    }, SNAPSHOT_TIMEOUT_MS);
+                })
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
     async handleSnapshotRequest(request, callback) {
         if (this.simplisafe.isBlocked && Date.now() < this.simplisafe.nextAttempt) {
             callback(new Error('Camera snapshot request blocked (rate limited)'));
@@ -124,40 +180,69 @@ class StreamingDelegate {
             }
         }
 
-        try {
-            const newIpAddress = await dnsLookup('media.simplisafe.com');
-            this.serverIpAddress = newIpAddress.address;
-        } catch (_err) {
-            if (!this.serverIpAddress) {
-                this.log.error('Could not resolve hostname for media.simplisafe.com');
-            }
+        const cached = this.cachedSnapshots.get(resolution);
+        if (cached && Date.now() - cached.time < this.snapshotCacheTTL) {
+            callback(undefined, cached.img);
+            return;
         }
 
-        const url = {
-            url: `https://${this.serverIpAddress}/v1/${this.ss3Camera.cameraDetails.uuid}/mjpg?x=${request.width}&fr=1`,
-            headers: {
-                Authorization: `Bearer ${this.ss3Camera.authManager.accessToken}`
-            },
-            rejectUnauthorized: false // OK because we are using IP and just polled DNS
-        };
+        const gen = this.snapshotGeneration;
+        const inFlightKey = `${gen}:${resolution}`;
+        let pending = this.inFlightSnapshots.get(inFlightKey);
+        if (!pending) {
+            pending = (async () => {
+                try {
+                    await this._resolveMediaHost();
+                } catch (_err) {
+                    this.log.error('Could not resolve hostname for media.simplisafe.com');
+                }
 
-        jpegExtract(url)
-            .then((img) => {
-                if (this.ss3Camera.debug)
-                    this.log(
-                        `Closed '${this.cameraDetails.cameraSettings.cameraName}' snapshot request with ${Math.round(img.length / 1000)}kB image`
-                    );
-                callback(undefined, img);
-            })
-            .catch((err) => {
-                this.log.error(
-                    'An error occurred while making snapshot request:',
-                    err.statusCode ? err.statusCode : '',
-                    err.statusMessage ? err.statusMessage : ''
-                );
-                if (this.ss3Camera.debug) this.log.error(err);
-                callback(err);
+                const url = {
+                    url: `https://${this.serverIpAddress}/v1/${this.ss3Camera.cameraDetails.uuid}/mjpg?x=${request.width}&fr=1`,
+                    headers: {
+                        Authorization: `Bearer ${this.ss3Camera.authManager.accessToken}`
+                    },
+                    rejectUnauthorized: false // OK because we are using IP and just polled DNS
+                };
+
+                const img = await this._fetchSnapshotWithTimeout(url);
+                if (this.snapshotGeneration === gen) {
+                    this.cachedSnapshots.set(resolution, { img, time: Date.now() });
+                }
+                return img;
+            })().finally(() => {
+                if (this.inFlightSnapshots.get(inFlightKey) === pending) {
+                    this.inFlightSnapshots.delete(inFlightKey);
+                }
             });
+            this.inFlightSnapshots.set(inFlightKey, pending);
+        }
+
+        try {
+            const img = await pending;
+            if (this.ss3Camera.debug)
+                this.log(
+                    `Closed '${this.cameraDetails.cameraSettings.cameraName}' snapshot request with ${Math.round(img.length / 1000)}kB image`
+                );
+            callback(undefined, img);
+        } catch (err) {
+            const stale = this.cachedSnapshots.get(resolution);
+            if (stale) {
+                this.log.warn(
+                    `Snapshot request failed for '${this.cameraDetails.cameraSettings.cameraName}', serving stale snapshot:`,
+                    err.message || err
+                );
+                callback(undefined, stale.img);
+                return;
+            }
+            this.log.error(
+                'An error occurred while making snapshot request:',
+                err.statusCode ? err.statusCode : '',
+                err.statusMessage ? err.statusMessage : ''
+            );
+            if (this.ss3Camera.debug) this.log.error(err);
+            callback(err);
+        }
     }
 
     handlePrivacyShutterClosedSnapshotRequest(callback) {
@@ -270,22 +355,18 @@ class StreamingDelegate {
                     }
 
                     try {
-                        const newIpAddress = await dnsLookup('media.simplisafe.com');
-                        this.serverIpAddress = newIpAddress.address;
+                        await this._resolveMediaHost();
                     } catch (err) {
-                        if (!this.serverIpAddress) {
-                            delete this.pendingSessions[sessionIdentifier];
-                            this.log.error(
-                                'Camera stream request failed, could not resolve hostname for media.simplisafe.com',
-                                err
-                            );
-                            callback(err);
-                            return;
-                        }
+                        delete this.pendingSessions[sessionIdentifier];
+                        this.log.error(
+                            'Camera stream request failed, could not resolve hostname for media.simplisafe.com',
+                            err
+                        );
+                        callback(err);
+                        return;
                     }
 
                     let sourceArgs = [
-                        ['-re'],
                         ['-headers', `Authorization: Bearer ${this.ss3Camera.authManager.accessToken}`],
                         [
                             '-i',
@@ -297,10 +378,10 @@ class StreamingDelegate {
                         ['-map', '0:0'],
                         ['-vcodec', 'libx264'],
                         ['-tune', 'zerolatency'],
-                        ['-preset', 'superfast'],
+                        ['-preset', 'ultrafast'],
+                        ['-threads', '2'],
                         ['-pix_fmt', 'yuv420p'],
                         ['-r', fps],
-                        ['-f', 'rawvideo'],
                         ['-vf', `scale=${width}:-2`],
                         ['-b:v', `${videoBitrate}k`],
                         ['-bufsize', `${2 * videoBitrate}k`],

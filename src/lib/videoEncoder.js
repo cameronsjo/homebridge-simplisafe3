@@ -44,7 +44,7 @@ export function encoderArgs(encoder) {
     if (encoder === 'h264_v4l2m2m') {
         return ['-vcodec', 'h264_v4l2m2m'];
     }
-    return ['-vcodec', 'libx264', '-tune', 'zerolatency', '-preset', 'ultrafast'];
+    return ['-vcodec', 'libx264', '-tune', 'zerolatency', '-preset', 'ultrafast', '-threads', '2'];
 }
 
 function probeHardwareEncoder(ffmpegPath) {
