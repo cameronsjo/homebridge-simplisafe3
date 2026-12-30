@@ -38,6 +38,8 @@ const LIVEKIT_TOKEN_TIMEOUT_MS = 10000;
 const LIVEKIT_CONNECT_TIMEOUT_MS = 15000;
 const SNAPSHOT_ENCODE_TIMEOUT_MS = 10000;
 const SNAPSHOT_TOTAL_BUDGET_MS = 24000;
+const SNAPSHOT_MAX_ATTEMPTS = 2;
+const SNAPSHOT_MIN_RETRY_MS = 3000;
 const ACTIVE_FRAME_MAX_AGE_MS = 5000;
 const FFMPEG_SIGKILL_DELAY_MS = 2000;
 
@@ -234,24 +236,23 @@ class LiveKitStreamingDelegate {
     }
 
     async _captureSnapshotWithRetries(width, height, startTime, gen) {
-        // Stay within HAP's ~25s snapshot budget across both attempts:
-        // attempt 1 gets up to 15s, attempt 2 uses remaining budget if >= 3s left.
+        // Stay within HAP's ~25s snapshot budget. An attempt may use all of it:
+        // a sleeping camera can need more than 15s to send its first frame, and
+        // giving up early only makes it start over. The second attempt is for
+        // errors that come back quickly, never for a timeout.
         const deadline = startTime + SNAPSHOT_TOTAL_BUDGET_MS;
-        const maxPerAttempt = [15000, 9000];
         let lastErr = null;
-        for (let attempt = 0; attempt < maxPerAttempt.length; attempt++) {
-            const remaining = deadline - Date.now();
-            if (attempt > 0 && remaining < 3000) {
+        for (let attempt = 0; attempt < SNAPSHOT_MAX_ATTEMPTS; attempt++) {
+            if (attempt > 0 && deadline - Date.now() < SNAPSHOT_MIN_RETRY_MS) {
                 break;
             }
-            const timeoutMs = Math.min(maxPerAttempt[attempt], Math.max(remaining, 1000));
             try {
                 if (this.ss3Camera.debug) {
                     this.log(
                         `[LiveKitDelegate] ${attempt === 0 ? 'Cache miss, starting' : 'Retrying'} LiveKit session for snapshot (attempt ${attempt + 1})`
                     );
                 }
-                const snapshot = await this._captureSnapshotFromLiveKit(width, height, timeoutMs);
+                const snapshot = await this._captureSnapshotFromLiveKit(width, height, deadline);
                 if (this.snapshotGeneration === gen) {
                     this.cachedSnapshot = snapshot;
                     this.snapshotCacheTime = Date.now();
@@ -267,8 +268,15 @@ class LiveKitStreamingDelegate {
         throw lastErr;
     }
 
-    async _captureSnapshotFromLiveKit(width, height, timeoutMs = 30000) {
+    async _captureSnapshotFromLiveKit(width, height, deadline = Date.now() + SNAPSHOT_TOTAL_BUDGET_MS) {
+        const startTime = Date.now();
         const token = await this._getLiveKitToken();
+
+        // Fetching the token counts against the deadline too
+        const timeoutMs = deadline - Date.now();
+        if (timeoutMs <= 0) {
+            throw new Error('Snapshot timeout - no time left after fetching the LiveKit token');
+        }
 
         return new Promise((resolve, reject) => {
             const room = new Room();
@@ -280,7 +288,8 @@ class LiveKitStreamingDelegate {
                 // Disconnect so a stalled session doesn't stay attached to the
                 // camera (keeps a battery camera awake) after we've given up
                 room.disconnect().catch(() => {});
-                reject(new Error(`Snapshot timeout - no frame received within ${Math.round(timeoutMs / 1000)}s`));
+                const waited = Math.round((Date.now() - startTime) / 1000);
+                reject(new Error(`Snapshot timeout - no frame received within ${waited}s`));
             }, timeoutMs);
 
             room.on(RoomEvent.TrackSubscribed, async (track, _publication, _participant) => {

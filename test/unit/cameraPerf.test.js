@@ -164,6 +164,59 @@ test('LiveKitStreamingDelegate coalesces concurrent snapshot requests into one c
     assert.deepEqual(results[0], Buffer.from('jpeg-bytes'));
 });
 
+test('LiveKitStreamingDelegate gives a slow camera the whole snapshot budget in one attempt', async () => {
+    const delegate = makeLiveKitDelegate();
+    const deadlines = [];
+    delegate._captureSnapshotFromLiveKit = async (_width, _height, deadline) => {
+        deadlines.push(deadline);
+        return Buffer.from('jpeg-bytes');
+    };
+
+    const start = Date.now();
+    await delegate._captureSnapshotWithRetries(640, 360, start, 0);
+    assert.deepEqual(deadlines, [start + 24000]);
+});
+
+test('LiveKitStreamingDelegate retries a snapshot after a quick error, against the same deadline', async () => {
+    const delegate = makeLiveKitDelegate();
+    const deadlines = [];
+    delegate._captureSnapshotFromLiveKit = async (_width, _height, deadline) => {
+        deadlines.push(deadline);
+        if (deadlines.length === 1) throw new Error('Failed to get LiveKit token: 502');
+        return Buffer.from('jpeg-bytes');
+    };
+
+    const start = Date.now();
+    const snapshot = await delegate._captureSnapshotWithRetries(640, 360, start, 0);
+    assert.deepEqual(snapshot, Buffer.from('jpeg-bytes'));
+    assert.deepEqual(deadlines, [start + 24000, start + 24000]);
+});
+
+test('LiveKitStreamingDelegate does not retry a snapshot once the budget is spent', async () => {
+    const delegate = makeLiveKitDelegate();
+    let captures = 0;
+    delegate._captureSnapshotFromLiveKit = async () => {
+        captures++;
+        throw new Error('Snapshot timeout - no frame received within 24s');
+    };
+
+    // 22s in: under the 3s a retry needs
+    await assert.rejects(
+        () => delegate._captureSnapshotWithRetries(640, 360, Date.now() - 22000, 0),
+        /no frame received within 24s/
+    );
+    assert.equal(captures, 1);
+});
+
+test('LiveKitStreamingDelegate opens no room when the token used up the snapshot budget', async () => {
+    const delegate = makeLiveKitDelegate();
+    delegate._getLiveKitToken = async () => 'lk-jwt';
+    await assert.rejects(
+        () => delegate._captureSnapshotFromLiveKit(640, 360, Date.now() - 1),
+        /no time left after fetching the LiveKit token/
+    );
+});
+
 test('LiveKitStreamingDelegate reuses active live stream frame for snapshots without opening a second room', async () => {
     const delegate = makeLiveKitDelegate();
     let roomsOpened = 0;
